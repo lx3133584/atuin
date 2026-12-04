@@ -348,25 +348,20 @@ async fn pass_output(
     let mut quiet_screen = None;
     loop {
         let opened = tokio::time::Instant::now();
+        // Rex may send output in one message with the terminal's size.
+        let pieces = attached.pieces.push(&[]);
+        if pass_pieces(pieces, &mut parser, &mut attached.size, msg_tx).await {
+            return;
+        }
         'stream: loop {
             tokio::select! {
                 message = attached.stream.next() => match message {
                     Some(Ok(Message::Binary(data))) => {
                         // Rex may have reported the screen with this output on it.
                         quiet_screen = None;
-                        for piece in attached.pieces.push(&data) {
-                            let msg = match piece {
-                                Piece::Output(output) => Msg::Data(parser.read(output)),
-                                Piece::Notice(Notice::Resize { rows, cols }) => {
-                                    attached.size = (rows, cols);
-                                    Msg::Resize { rows, cols }
-                                }
-                                Piece::Notice(Notice::ChildExited) => return,
-                                Piece::Notice(Notice::Unknown) => continue,
-                            };
-                            // Waiting for the emulator holds the stream back, and Rex holds the
-                            // terminal's program back in turn, as a proxy would.
-                            let _ = msg_tx.send(msg).await;
+                        let pieces = attached.pieces.push(&data);
+                        if pass_pieces(pieces, &mut parser, &mut attached.size, msg_tx).await {
+                            return;
                         }
                     }
                     Some(Ok(_)) => {}
@@ -421,6 +416,31 @@ async fn pass_output(
         quiet_screen = None;
         attached = again;
     }
+}
+
+/// Send `pieces` of a terminal's stream to `msg_tx` in order, and keep the terminal's `size`.
+/// Returns whether the terminal's program exited.
+async fn pass_pieces(
+    pieces: Vec<Piece>,
+    parser: &mut Parser,
+    size: &mut (u16, u16),
+    msg_tx: &mpsc::Sender<Msg>,
+) -> bool {
+    for piece in pieces {
+        let msg = match piece {
+            Piece::Output(output) => Msg::Data(parser.read(output)),
+            Piece::Notice(Notice::Resize { rows, cols }) => {
+                *size = (rows, cols);
+                Msg::Resize { rows, cols }
+            }
+            Piece::Notice(Notice::ChildExited) => return true,
+            Piece::Notice(Notice::Unknown) => continue,
+        };
+        // Waiting for the emulator holds the stream back, and Rex holds the terminal's program
+        // back in turn, as a proxy would.
+        let _ = msg_tx.send(msg).await;
+    }
+    false
 }
 
 /// How long a terminal prints nothing before Rex reports its screen, and again after the report,
@@ -773,6 +793,7 @@ mod tests {
 
     use proptest::prelude::*;
     use rstest::rstest;
+    use tokio_tungstenite::tungstenite::protocol::Role;
 
     use super::*;
 
@@ -949,6 +970,52 @@ mod tests {
             Piece::Notice(Notice::Resize { rows: 24, cols: 80 }),
             output(forged),
         ]);
+    }
+
+    /// Both ends of a WebSocket.
+    async fn sockets() -> (Socket, Socket) {
+        let (near, far) = UnixStream::pair().expect("a pair of sockets");
+        (
+            WebSocketStream::from_raw_socket(near, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(far, Role::Server, None).await,
+        )
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn output_in_one_message_with_the_size_is_passed_on_before_the_next_message() {
+        let (control, _rex_control) = sockets().await;
+        let (stream, _rex_stream) = sockets().await;
+        // Rex sends nothing after the message that `Attached::new` reads.
+        let mut pieces = Pieces::new(NONCE);
+        let mut found = pieces.push(format!("snapshot{}done", resize(24, 80)).as_bytes());
+        pieces.replay(found.drain(1..));
+        let attached = Attached {
+            block: Block {
+                session: "session:1".to_owned(),
+                id: "block:1".to_owned(),
+            },
+            stream,
+            pieces,
+            size: (24, 80),
+        };
+        let mut control = Control {
+            socket: control,
+            calls: 0,
+            session: None,
+        };
+        let address = Address {
+            server: PathBuf::from("/rex.sock"),
+            block: "block:1".to_owned(),
+        };
+        let (msg_tx, mut msg_rx) = mpsc::channel(8);
+
+        let passed = tokio::select! {
+            () = pass_output(&mut control, &address, attached, &msg_tx) => None,
+            passed = tokio::time::timeout(Duration::from_secs(2), msg_rx.recv()) => passed.ok(),
+        };
+
+        assert!(matches!(passed, Some(Some(Msg::Data(output))) if output.data() == b"done"));
     }
 
     proptest! {
