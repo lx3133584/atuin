@@ -283,8 +283,8 @@ async fn follow_block(
             return Ok(None);
         }
         let attached = Attached::new(control, address, block).await?;
-        // The shell prints nothing while it waits for this reader, so the stream carries on from
-        // the screen that Rex reports here.
+        // The emulator starts from the screen that Rex reports here, and takes the screen again
+        // once the terminal is quiet.
         let (rows, cols) = attached.size;
         let shown = shown(control, &attached.block, rows, cols).await.unwrap_or_default();
         Ok::<_, Error>(Some((attached, shown)))
@@ -342,8 +342,10 @@ async fn pass_output(
 ) {
     let mut parser = Parser::new();
     let mut reopened = false;
-    // Whether the emulator's screen may differ from the terminal's.
-    let mut stale = false;
+    // Whether the emulator's screen may differ from the terminal's. The emulator starts from a
+    // screen that Rex reported after the stream opened, so anything the terminal printed between
+    // the two is on that screen and in the stream as well.
+    let mut stale = true;
     // The terminal's screen, which Rex reported after the terminal last printed.
     let mut quiet_screen = None;
     loop {
